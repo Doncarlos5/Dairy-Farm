@@ -71,7 +71,7 @@ export function Layout({ children }: { children: ReactNode }) {
   }
 
   const visibleNavItems = navItems.filter(item => {
-    if (item.ownerOnly && profile?.role !== 'owner') return false
+     if (item.ownerOnly && profile?.role !== 'owner' && profile?.role !== 'manager') return false
     return true
   })
 

@@ -76,7 +76,7 @@ export function Info() {
       <Card className="p-6 bg-slate-50 border-slate-200">
         <h3 className="font-bold text-slate-800 text-lg mb-2">Need Help?</h3>
         <p className="text-slate-600 text-sm">
-          If you encounter any bugs, have suggestions for new features, or need technical support, please contact the system administrator at <a href="mailto:support@dairymanager.com" className="text-orange-600 font-semibold hover:underline">support@dairymanager.com</a>.
+          If you encounter any bugs, have suggestions for new features, or need technical support, please contact the system administrator at <a href="mailto:collinsdairy.support@gmail.com" className="text-orange-600 font-semibold hover:underline">collinsdairy.support@gmail.com</a>.
         </p>
       </Card>
     </div>

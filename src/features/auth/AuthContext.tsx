@@ -17,6 +17,7 @@ type AuthContextType = {
   session: Session | null
   profile: Profile | null
   loading: boolean
+  isRecovering: boolean
   signOut: () => Promise<void>
 }
 
@@ -26,6 +27,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null)
   const [profile, setProfile] = useState<Profile | null>(null)
   const [loading, setLoading] = useState(true)
+  const [isRecovering, setIsRecovering] = useState(false)
 
   useEffect(() => {
     // 1. Check active session on mount
@@ -39,13 +41,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
 
     // 2. Listen for auth changes
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       setSession(session)
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsRecovering(true) 
+      }
       if (session) {
         fetchProfile(session.user.id)
       } else {
         setProfile(null)
         setLoading(false)
+        setIsRecovering(false)
       }
     })
 
@@ -88,7 +94,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ session, profile, loading, signOut }}>
+    <AuthContext.Provider value={{ session, profile, loading, isRecovering, signOut }}>
       {children}
     </AuthContext.Provider>
   )
