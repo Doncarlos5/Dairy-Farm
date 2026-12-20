@@ -1,6 +1,8 @@
 import { supabase } from '../../lib/supabase'
 import type { FeedItem, FeedAudit, FeedPurchase } from '../../lib/schemas'
 
+const todayISO = () => new Date().toISOString().split('T')[0]
+
 function mapFeedItem(row: any): FeedItem {
   return {
     id: row.id, farmId: row.farm_id, name: row.name, category: row.category,
@@ -45,7 +47,7 @@ export async function addFeedItem(item: Omit<FeedItem, 'id' | 'createdAt'>): Pro
   const { data, error } = await supabase.from('feed_inventory').insert({
     farm_id: item.farmId, name: item.name, category: item.category,
     quantity: item.quantity, unit: item.unit, reorder_level: item.reorderLevel,
-    cost_per_unit: item.costPerUnit, last_restocked: item.lastRestocked || new Date().toISOString().slice(0, 10)
+    cost_per_unit: item.costPerUnit, last_restocked: item.lastRestocked || todayISO()
   }).select().single()
   if (error) throw error
   return mapFeedItem(data)
@@ -54,7 +56,7 @@ export async function addFeedItem(item: Omit<FeedItem, 'id' | 'createdAt'>): Pro
 // Sets the stock quantity directly. Do NOT use this for restocks: use restockFeed(),
 // which also records the price paid. Kept for corrections and any older code that still calls it.
 export async function updateFeedQuantity(id: string, newQuantity: number): Promise<void> {
-  const { error } = await supabase.from('feed_inventory').update({ quantity: newQuantity, last_restocked: new Date().toISOString().slice(0, 10) }).eq('id', id)
+  const { error } = await supabase.from('feed_inventory').update({ quantity: newQuantity, last_restocked: todayISO() }).eq('id', id)
   if (error) throw error
 }
 
@@ -63,12 +65,19 @@ export async function deleteFeedItem(id: string): Promise<void> {
   if (error) throw error
 }
 
+// Who the feed was given to:
+//   'cow'    - one specific cow (cowId is set)
+//   'calves' - calves / bulk feeding (no cowId)
+//   'herd'   - the whole herd, e.g. hay that can't be split per cow (no cowId)
+export type FeedTarget = 'cow' | 'calves' | 'herd'
+
 export async function logFeedUsage(
-  farmId: string, feedItemId: string, cowId: string | null, quantity: number, recordedBy: string, currentStock: number
+  farmId: string, feedItemId: string, cowId: string | null, quantity: number, recordedBy: string, currentStock: number,
+  target: FeedTarget = cowId ? 'cow' : 'calves'
 ): Promise<void> {
   const { error: logError } = await supabase.from('feed_consumption').insert({
-    farm_id: farmId, feed_item_id: feedItemId, cow_id: cowId,
-    date: new Date().toISOString().slice(0, 10), quantity_used: quantity, recorded_by: recordedBy
+    farm_id: farmId, feed_item_id: feedItemId, cow_id: cowId, target,
+    date: todayISO(), quantity_used: quantity, recorded_by: recordedBy
   })
   if (logError) throw logError
 
@@ -78,7 +87,7 @@ export async function logFeedUsage(
 }
 
 export async function getTodayFeedUsage(farmId: string) {
-  const today = new Date().toISOString().slice(0, 10)
+  const today = todayISO()
   const { data, error } = await supabase.from('feed_consumption').select('*').eq('farm_id', farmId).eq('date', today)
   if (error) throw error
   return data || []
@@ -94,6 +103,7 @@ export interface RestockResult {
 
 // Adds stock, saves the purchase (with the price paid) and sets the item's current price,
 // all in one database step. Requires the restock_feed() function from the SQL setup.
+// Approving a staff restock request is handled by the approve_expense() database function.
 export async function restockFeed(
   feedItemId: string,
   quantity: number,
@@ -106,7 +116,7 @@ export async function restockFeed(
     p_quantity: quantity,
     p_unit_price: unitPrice,
     p_supplier: supplier?.trim() || null,
-    p_purchased_on: purchasedOn || new Date().toISOString().slice(0, 10)
+    p_purchased_on: purchasedOn || todayISO()
   })
   if (error) throw error
   const row = Array.isArray(data) ? data[0] : data
@@ -115,19 +125,6 @@ export async function restockFeed(
     previousUnitPrice: Number(row.previous_price),
     totalCost: Number(row.total_paid)
   }
-}
-
-// Use this when an Owner/Manager APPROVES a staff restock request.
-// The request's total amount and quantity give the price paid per unit.
-export async function approveFeedRestock(
-  feedItemId: string,
-  quantityAdded: number,
-  totalAmount: number,
-  purchasedOn?: string
-): Promise<RestockResult> {
-  if (!(quantityAdded > 0)) throw new Error('Quantity must be greater than zero')
-  const unitPrice = Math.round((totalAmount / quantityAdded) * 100) / 100
-  return restockFeed(feedItemId, quantityAdded, unitPrice, undefined, purchasedOn)
 }
 
 export async function getFeedPurchases(farmId: string, feedItemId?: string): Promise<FeedPurchase[]> {
@@ -144,7 +141,7 @@ export async function getFeedPurchases(farmId: string, feedItemId?: string): Pro
 export async function saveFeedAudit(farmId: string, auditorName: string, details: any[]): Promise<void> {
   const { error } = await supabase.from('feed_audits').insert({
     farm_id: farmId,
-    date: new Date().toISOString().slice(0, 10),
+    date: todayISO(),
     auditor_name: auditorName,
     details: details
   })

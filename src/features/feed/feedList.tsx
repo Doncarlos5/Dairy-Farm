@@ -8,6 +8,9 @@ import { getAllCows } from '../cows/cowService'
 import { useAuth } from '../auth/AuthContext'
 import { supabase } from '../../lib/supabase'
 
+const todayISO = () => new Date().toISOString().split('T')[0]
+const formatDate = () => new Date().toLocaleDateString()
+
 // "Bags" -> "bag", "Litres" -> "litre", "Kg" -> "kg"
 const singularUnit = (unit: string) => unit.replace(/s$/i, '').toLowerCase()
 
@@ -36,7 +39,8 @@ export function FeedList() {
   const [physicalCounts, setPhysicalCounts] = useState<Record<string, string>>({})
 
   const [form, setForm] = useState({ name: '', category: 'Concentrate', quantity: '0', unit: 'Bags', reorderLevel: '5', costPerUnit: '0' })
-  const [logForm, setLogForm] = useState({ feedItemId: '', cowId: 'bulk', quantity: '' })
+  // cowId holds 'herd' (whole herd), 'bulk' (calves / bulk feeding) or a specific cow's id
+  const [logForm, setLogForm] = useState({ feedItemId: '', cowId: 'herd', quantity: '' })
 
   // Restock form (replaces the old prompt box)
   const [restockItem, setRestockItem] = useState<FeedItem | null>(null)
@@ -81,7 +85,7 @@ export function FeedList() {
       })
       if (qty > 0 && cost > 0) {
         await addExpense({
-          farmId, date: new Date().toISOString().slice(0, 10), category: 'Feed',
+          farmId, date: todayISO(), category: 'Feed',
           amount: qty * cost, description: `Initial stock: ${qty} ${form.unit} of ${form.name}`,
           status: isOwner ? 'approved' : 'pending', feedItemId: newItem.id, quantityAdded: qty, createdByName: selectedUser
         })
@@ -98,9 +102,10 @@ export function FeedList() {
     if (qty > feedItem.quantity) return alert(`Cannot log ${qty}. Only ${feedItem.quantity} left.`)
 
     try {
-      const cowId = logForm.cowId === 'bulk' ? null : logForm.cowId
-      await logFeedUsage(farmId, feedItem.id, cowId, qty, selectedUser, feedItem.quantity)
-      setLogForm({ feedItemId: '', cowId: 'bulk', quantity: '' }); setShowLogForm(false); loadData()
+      const target = logForm.cowId === 'herd' ? 'herd' : logForm.cowId === 'bulk' ? 'calves' : 'cow'
+      const cowId = target === 'cow' ? logForm.cowId : null
+      await logFeedUsage(farmId, feedItem.id, cowId, qty, selectedUser, feedItem.quantity, target)
+      setLogForm({ feedItemId: '', cowId: 'herd', quantity: '' }); setShowLogForm(false); loadData()
     } catch (err) { alert('Failed to log feed usage.') }
   }
 
@@ -135,14 +140,14 @@ export function FeedList() {
       if (!confirmed) return
     }
 
-    const today = new Date().toISOString().slice(0, 10)
+    const today = todayISO()
     const details = `${qty} ${restockItem.unit} of ${restockItem.name} @ KSH ${price.toLocaleString()} per ${unitName}${supplier ? ` from ${supplier}` : ''}`
 
     setRestocking(true)
     try {
       if (isOwner) {
         // Adds stock, saves the purchase and updates the current price in one step
-        const result = await restockFeed(restockItem.id, qty, price, supplier || undefined)
+        const result = await restockFeed(restockItem.id, qty, price, supplier || undefined, today)
         await addExpense({
           farmId, date: today, category: 'Feed',
           amount: result.totalCost, description: `Restocked ${details}`,
@@ -189,7 +194,7 @@ export function FeedList() {
       }
     })
 
-    let reportText = `📋 *END OF DAY FEED AUDIT*\nSubmitted by: ${selectedUser}\nDate: ${new Date().toLocaleDateString()}\n\n`
+    let reportText = `📋 *END OF DAY FEED AUDIT*\nSubmitted by: ${selectedUser}\nDate: ${formatDate()}\n\n`
     
     auditDetails.forEach(detail => {
       reportText += `* ${detail.itemName}:\n   Expected: ${detail.expected} ${detail.unit}\n   Physical: ${detail.physical} ${detail.unit}\n   Variance: ${detail.variance !== 0 ? `⚠️ ${detail.variance} ${detail.unit}` : '✅ 0'}\n\n`
@@ -215,6 +220,15 @@ export function FeedList() {
   const lowStockItems = items.filter(i => i.quantity <= i.reorderLevel)
   const displayedItems = filterLowStock ? lowStockItems : items
   const pendingRestocks = allExpenses.filter(e => e.category === 'Feed' && e.status === 'pending' && e.feedItemId)
+
+  // Who a feed log entry was for (older entries have no target, so work it out from the cow)
+  const targetLabel = (log: any) => {
+    const target = log.target ?? (log.cow_id ? 'cow' : 'calves')
+    if (target === 'herd') return 'Whole herd'
+    if (target === 'calves') return 'Calves / Bulk'
+    const cow = cows.find(c => c.id === log.cow_id)
+    return cow ? cow.name || cow.tagId : 'Unknown cow'
+  }
 
   // Live figures for the restock form
   const restockQty = Number(restockForm.quantity) || 0
@@ -278,7 +292,7 @@ export function FeedList() {
               <h4 className="text-lg font-semibold mb-4 text-emerald-900">Log Feed Consumption</h4>
               <form onSubmit={handleLogFeed} className="grid gap-4 md:grid-cols-4">
                 <label className="text-sm text-slate-700"><span className="mb-1 block font-medium">Feed Item</span><select value={logForm.feedItemId} onChange={(e) => setLogForm({...logForm, feedItemId: e.target.value})} className="w-full rounded-xl border border-slate-300 px-3 py-2" required><option value="">Select feed...</option>{items.map(i => <option key={i.id} value={i.id}>{i.name} ({i.quantity} {i.unit} left)</option>)}</select></label>
-                <label className="text-sm text-slate-700"><span className="mb-1 block font-medium">Target</span><select value={logForm.cowId} onChange={(e) => setLogForm({...logForm, cowId: e.target.value})} className="w-full rounded-xl border border-slate-300 px-3 py-2"><option value="bulk">Calves / Bulk Feeding</option>{cows.filter(c => c.status !== 'calf').map(c => <option key={c.id} value={c.id}>{c.name || c.tagId}</option>)}</select></label>
+                <label className="text-sm text-slate-700"><span className="mb-1 block font-medium">Target</span><select value={logForm.cowId} onChange={(e) => setLogForm({...logForm, cowId: e.target.value})} className="w-full rounded-xl border border-slate-300 px-3 py-2"><option value="herd">Whole herd (all cows)</option><option value="bulk">Calves / Bulk Feeding</option>{cows.filter(c => c.status !== 'calf').map(c => <option key={c.id} value={c.id}>{c.name || c.tagId}</option>)}</select>{logForm.cowId === 'herd' && <span className="mt-1 block text-xs text-slate-500">For feed given to all cows together, such as hay.</span>}</label>
                 <label className="text-sm text-slate-700"><span className="mb-1 block font-medium">Quantity Used</span><input type="number" min="0" step="0.1" value={logForm.quantity} onChange={(e) => setLogForm({...logForm, quantity: e.target.value})} placeholder="e.g. 5" className="w-full rounded-xl border border-slate-300 px-3 py-2" required /></label>
                 <div className="flex items-end"><button type="submit" className="w-full rounded-xl bg-emerald-600 px-6 py-2 text-white hover:bg-emerald-700 h-[42px]">Deduct from Stock</button></div>
               </form>
@@ -356,11 +370,10 @@ export function FeedList() {
                 <tbody>
                   {todayUsage.length > 0 ? todayUsage.map((log, i) => {
                     const feedItem = items.find(f => f.id === log.feed_item_id)
-                    const cow = cows.find(c => c.id === log.cow_id)
                     return (
                       <tr key={i} className="border-t border-slate-100 hover:bg-slate-50">
                         <td className="px-6 py-3 font-medium text-slate-800">{feedItem?.name || 'Unknown'}</td>
-                        <td className="px-6 py-3">{cow ? cow.name || cow.tagId : 'Calves / Bulk'}</td>
+                        <td className="px-6 py-3">{targetLabel(log)}</td>
                         <td className="px-6 py-3 font-bold text-orange-600">-{log.quantity_used} {feedItem?.unit}</td>
                         <td className="px-6 py-3 text-xs text-slate-500">{log.recorded_by}</td>
                       </tr>
@@ -376,13 +389,12 @@ export function FeedList() {
           <div className="md:hidden space-y-4">
             {todayUsage.length > 0 ? todayUsage.map((log, i) => {
               const feedItem = items.find(f => f.id === log.feed_item_id)
-              const cow = cows.find(c => c.id === log.cow_id)
               return (
                 <Card key={i} className="p-4 flex flex-col gap-2">
                   <div className="flex justify-between items-start">
                     <div>
                       <p className="font-bold text-slate-800">{feedItem?.name || 'Unknown'}</p>
-                      <p className="text-sm text-slate-500">Target: {cow ? cow.name || cow.tagId : 'Calves / Bulk'}</p>
+                      <p className="text-sm text-slate-500">Target: {targetLabel(log)}</p>
                     </div>
                     <p className="font-bold text-orange-600">-{log.quantity_used} {feedItem?.unit}</p>
                   </div>
