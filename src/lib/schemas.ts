@@ -171,3 +171,14 @@ export interface FeedAudit {
   }[]
   createdAt: Date
 }
+export interface FeedPurchase {
+  id: string
+  farmId: string
+  feedItemId: string
+  quantity: number
+  unitPrice: number
+  totalCost: number
+  supplier?: string
+  purchasedOn: string
+  createdAt: Date
+}

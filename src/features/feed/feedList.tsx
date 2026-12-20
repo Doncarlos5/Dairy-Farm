@@ -1,12 +1,15 @@
 import { useState, useEffect } from 'react'
-import { Plus, Trash2, Package, ArrowUpCircle, Clock, MinusCircle, Calculator, Scale, FileText, Send, CheckCircle2, History } from 'lucide-react'
-import type { FeedItem, Expense, Cow, FeedAudit } from '../../lib/schemas'
+import { Plus, Trash2, Package, ArrowUpCircle, Clock, MinusCircle, Calculator, Scale, FileText, Send, CheckCircle2, History, TrendingUp } from 'lucide-react'
+import type { FeedItem, Expense, Cow, FeedAudit, FeedPurchase } from '../../lib/schemas'
 import { Card } from '../../components/Card'
-import { getAllFeed, addFeedItem, updateFeedQuantity, deleteFeedItem, logFeedUsage, getTodayFeedUsage, saveFeedAudit, getAllFeedAudits } from './feedService'
+import { getAllFeed, addFeedItem, deleteFeedItem, logFeedUsage, getTodayFeedUsage, saveFeedAudit, getAllFeedAudits, restockFeed, getFeedPurchases } from './feedService'
 import { addExpense, getAllExpenses } from '../finances/financeService'
 import { getAllCows } from '../cows/cowService'
 import { useAuth } from '../auth/AuthContext'
 import { supabase } from '../../lib/supabase'
+
+// "Bags" -> "bag", "Litres" -> "litre", "Kg" -> "kg"
+const singularUnit = (unit: string) => unit.replace(/s$/i, '').toLowerCase()
 
 export function FeedList() {
   const { profile } = useAuth()
@@ -15,7 +18,7 @@ export function FeedList() {
   const workerNum = profile?.workerNumber || 'N/A'
   const isOwner = profile?.role === 'owner' || profile?.role === 'manager'
 
-  const [activeTab, setActiveTab] = useState<'inventory' | 'logs' | 'audit' | 'history'>('inventory')
+  const [activeTab, setActiveTab] = useState<'inventory' | 'logs' | 'audit' | 'history' | 'prices'>('inventory')
   
   const [items, setItems] = useState<FeedItem[]>([])
   const [allExpenses, setAllExpenses] = useState<Expense[]>([])
@@ -23,6 +26,7 @@ export function FeedList() {
   const [users, setUsers] = useState<any[]>([])
   const [todayUsage, setTodayUsage] = useState<any[]>([])
   const [auditHistory, setAuditHistory] = useState<FeedAudit[]>([])
+  const [purchases, setPurchases] = useState<FeedPurchase[]>([])
   const [loading, setLoading] = useState(true)
   
   const [showForm, setShowForm] = useState(false)
@@ -34,15 +38,22 @@ export function FeedList() {
   const [form, setForm] = useState({ name: '', category: 'Concentrate', quantity: '0', unit: 'Bags', reorderLevel: '5', costPerUnit: '0' })
   const [logForm, setLogForm] = useState({ feedItemId: '', cowId: 'bulk', quantity: '' })
 
+  // Restock form (replaces the old prompt box)
+  const [restockItem, setRestockItem] = useState<FeedItem | null>(null)
+  const [restockForm, setRestockForm] = useState({ quantity: '', unitPrice: '', supplier: '' })
+  const [restocking, setRestocking] = useState(false)
+
   const loadData = async () => {
     if (!farmId) return
     try {
       setLoading(true)
-      const [feedData, expensesData, cowsData, usersData, usageData, historyData] = await Promise.all([
+      const [feedData, expensesData, cowsData, usersData, usageData, historyData, purchasesData] = await Promise.all([
         getAllFeed(farmId), getAllExpenses(farmId), getAllCows(farmId),
         supabase.from('profiles').select('id, name, worker_number').eq('farm_id', farmId),
         getTodayFeedUsage(farmId),
-        getAllFeedAudits(farmId)
+        getAllFeedAudits(farmId),
+        // If the purchase history can't load, the rest of the page still works
+        getFeedPurchases(farmId).catch(err => { console.error('Error loading purchase history:', err); return [] as FeedPurchase[] })
       ])
       setItems(feedData)
       setAllExpenses(expensesData)
@@ -50,6 +61,7 @@ export function FeedList() {
       if (usersData.data) setUsers(usersData.data)
       setTodayUsage(usageData)
       setAuditHistory(historyData)
+      setPurchases(purchasesData)
     } catch (err) { console.error('Error loading feed:', err) } finally { setLoading(false) }
   }
 
@@ -92,27 +104,67 @@ export function FeedList() {
     } catch (err) { alert('Failed to log feed usage.') }
   }
 
-  const handleRestock = async (item: FeedItem, addedAmount: number) => {
-    if (addedAmount <= 0) return
+  const openRestock = (item: FeedItem) => {
+    setRestockItem(item)
+    // Prefill with the last price paid so it only needs changing when the store price changed
+    setRestockForm({ quantity: '', unitPrice: String(item.costPerUnit), supplier: '' })
+  }
+
+  const closeRestock = () => {
+    if (!restocking) setRestockItem(null)
+  }
+
+  const handleRestock = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!restockItem || !farmId) return
+
+    const qty = Number(restockForm.quantity)
+    const price = Number(restockForm.unitPrice)
+    const supplier = restockForm.supplier.trim()
+    const unitName = singularUnit(restockItem.unit)
+
+    if (!(qty > 0)) return alert('Enter how many you bought (more than zero).')
+    if (!(price > 0)) return alert('Enter the price you paid per unit.')
+
+    // Catch typos such as 450 entered instead of 45
+    const oldPrice = restockItem.costPerUnit
+    if (oldPrice > 0 && Math.abs(price - oldPrice) / oldPrice >= 0.2) {
+      const confirmed = window.confirm(
+        `The price changed from KSH ${oldPrice.toLocaleString()} to KSH ${price.toLocaleString()} per ${unitName}. Is this correct?`
+      )
+      if (!confirmed) return
+    }
+
+    const today = new Date().toISOString().slice(0, 10)
+    const details = `${qty} ${restockItem.unit} of ${restockItem.name} @ KSH ${price.toLocaleString()} per ${unitName}${supplier ? ` from ${supplier}` : ''}`
+
+    setRestocking(true)
     try {
-      const totalCost = addedAmount * item.costPerUnit
       if (isOwner) {
-        await updateFeedQuantity(item.id, item.quantity + addedAmount)
+        // Adds stock, saves the purchase and updates the current price in one step
+        const result = await restockFeed(restockItem.id, qty, price, supplier || undefined)
         await addExpense({
-          farmId, date: new Date().toISOString().slice(0, 10), category: 'Feed',
-          amount: totalCost, description: `Restocked ${addedAmount} ${item.unit} of ${item.name}`,
-          status: 'approved', feedItemId: item.id, quantityAdded: addedAmount, createdByName: selectedUser
+          farmId, date: today, category: 'Feed',
+          amount: result.totalCost, description: `Restocked ${details}`,
+          status: 'approved', feedItemId: restockItem.id, quantityAdded: qty, createdByName: selectedUser
         })
       } else {
+        // Stock and price are updated when the Owner approves this request
         await addExpense({
-          farmId, date: new Date().toISOString().slice(0, 10), category: 'Feed',
-          amount: totalCost, description: `Restock request: ${addedAmount} ${item.unit} of ${item.name}`,
-          status: 'pending', feedItemId: item.id, quantityAdded: addedAmount, createdByName: selectedUser
+          farmId, date: today, category: 'Feed',
+          amount: Math.round(qty * price * 100) / 100, description: `Restock request: ${details}`,
+          status: 'pending', feedItemId: restockItem.id, quantityAdded: qty, createdByName: selectedUser
         })
         alert('Restock sent for Owner approval.')
       }
+      setRestockItem(null)
       loadData()
-    } catch (err) { alert('Failed to process restock.') }
+    } catch (err) {
+      console.error(err)
+      alert('Failed to process restock.')
+    } finally {
+      setRestocking(false)
+    }
   }
 
   const handleDelete = async (id: string) => {
@@ -164,6 +216,14 @@ export function FeedList() {
   const displayedItems = filterLowStock ? lowStockItems : items
   const pendingRestocks = allExpenses.filter(e => e.category === 'Feed' && e.status === 'pending' && e.feedItemId)
 
+  // Live figures for the restock form
+  const restockQty = Number(restockForm.quantity) || 0
+  const restockPrice = Number(restockForm.unitPrice) || 0
+  const restockTotal = restockQty * restockPrice
+  const restockPriceChange = restockItem && restockItem.costPerUnit > 0 && restockPrice > 0
+    ? ((restockPrice - restockItem.costPerUnit) / restockItem.costPerUnit) * 100
+    : null
+
   if (loading) return <div className="p-8 text-slate-500">Loading inventory...</div>
 
   return (
@@ -188,8 +248,9 @@ export function FeedList() {
           { id: 'logs', label: 'Today\'s Logs', icon: FileText },
           { id: 'audit', label: 'End of Day Audit', icon: Calculator },
           { id: 'history', label: 'Audit History', icon: History },
+          { id: 'prices', label: 'Price History', icon: TrendingUp },
         ].map(tab => (
-          <button key={tab.id} onClick={() => setActiveTab(tab.id as any)} className={`flex items-center gap-2 px-6 py-3 text-sm font-bold border-b-2 capitalize transition-colors ${activeTab === tab.id ? 'border-orange-600 text-orange-600' : 'border-transparent text-slate-500 hover:text-slate-800'}`}>
+          <button key={tab.id} onClick={() => setActiveTab(tab.id as any)} className={`flex items-center gap-2 px-6 py-3 text-sm font-bold border-b-2 capitalize transition-colors whitespace-nowrap ${activeTab === tab.id ? 'border-orange-600 text-orange-600' : 'border-transparent text-slate-500 hover:text-slate-800'}`}>
             <tab.icon size={16} /> {tab.label}
           </button>
         ))}
@@ -235,16 +296,16 @@ export function FeedList() {
           <Card className="overflow-hidden hidden md:block">
             <div className="overflow-x-auto">
               <table className="min-w-full text-left text-sm whitespace-nowrap">
-                <thead className="bg-slate-50 text-slate-700"><tr><th className="px-6 py-4 font-semibold">Item</th><th className="px-6 py-4 font-semibold">Stock Level</th><th className="px-6 py-4 font-semibold">Action</th><th className="px-6 py-4 font-semibold">Value</th></tr></thead>
+                <thead className="bg-slate-50 text-slate-700"><tr><th className="px-6 py-4 font-semibold">Item</th><th className="px-6 py-4 font-semibold">Stock Level</th><th className="px-6 py-4 font-semibold">Action</th><th className="px-6 py-4 font-semibold">Value</th><th className="px-6 py-4"></th></tr></thead>
                 <tbody>
                   {displayedItems.map((item) => {
                     const isLow = item.quantity <= item.reorderLevel;
                     const pendingReq = pendingRestocks.find(r => r.feedItemId === item.id);
                     return (
                       <tr key={item.id} className={`border-t border-slate-100 ${isLow ? 'bg-red-50/50' : 'hover:bg-slate-50'}`}>
-                        <td className="px-6 py-4"><p className="font-bold text-slate-800 flex items-center gap-2"><Package size={16} className={isLow ? 'text-red-500' : 'text-slate-400'} />{item.name}</p><p className="text-slate-500 text-xs">Last restock: {item.lastRestocked || 'Never'}</p></td>
+                        <td className="px-6 py-4"><p className="font-bold text-slate-800 flex items-center gap-2"><Package size={16} className={isLow ? 'text-red-500' : 'text-slate-400'} />{item.name}</p><p className="text-slate-500 text-xs">Last restock: {item.lastRestocked || 'Never'}</p><p className="text-slate-500 text-xs">Current price: KSH {item.costPerUnit.toLocaleString()} per {singularUnit(item.unit)}</p></td>
                         <td className="px-6 py-4"><div className="flex items-baseline gap-1"><span className={`text-xl font-bold ${isLow ? 'text-red-600' : 'text-emerald-600'}`}>{item.quantity}</span><span className="text-slate-500 text-xs">{item.unit}</span></div>{pendingReq ? <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded"><Clock size={10} /> +{pendingReq.quantityAdded} pending</div> : <p className="text-xs text-slate-400">Alert at {item.reorderLevel}</p>}</td>
-                        <td className="px-6 py-4"><button onClick={() => { const amount = window.prompt(`How many ${item.unit} of ${item.name} are you adding?`); if (amount) handleRestock(item, Number(amount)); }} className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100 text-emerald-700 hover:bg-emerald-200 px-3 py-1.5 rounded-lg"><ArrowUpCircle size={14} /> Restock</button></td>
+                        <td className="px-6 py-4"><button onClick={() => openRestock(item)} className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100 text-emerald-700 hover:bg-emerald-200 px-3 py-1.5 rounded-lg"><ArrowUpCircle size={14} /> Restock</button></td>
                         <td className="px-6 py-4 font-bold text-slate-700">KSH {(item.quantity * item.costPerUnit).toLocaleString()}</td>
                         <td className="px-6 py-4">{isOwner && (<button onClick={() => handleDelete(item.id)} className="text-slate-400 hover:text-red-600"><Trash2 size={16} /></button>)}</td>
                       </tr>
@@ -265,6 +326,7 @@ export function FeedList() {
                     <div>
                       <p className="font-bold text-slate-800 flex items-center gap-2"><Package size={16} className={isLow ? 'text-red-500' : 'text-slate-400'} />{item.name}</p>
                       <p className="text-xs text-slate-500">Last restock: {item.lastRestocked || 'Never'}</p>
+                      <p className="text-xs text-slate-500">Current price: KSH {item.costPerUnit.toLocaleString()} per {singularUnit(item.unit)}</p>
                     </div>
                     <span className={`text-xl font-bold ${isLow ? 'text-red-600' : 'text-emerald-600'}`}>{item.quantity} <span className="text-sm text-slate-500">{item.unit}</span></span>
                   </div>
@@ -272,7 +334,7 @@ export function FeedList() {
                   <div className="flex justify-between items-center border-t border-slate-100 pt-3 mt-1">
                     <p className="font-bold text-slate-700 text-sm">KSH {(item.quantity * item.costPerUnit).toLocaleString()}</p>
                     <div className="flex gap-2">
-                      <button onClick={() => { const amount = window.prompt(`How many ${item.unit} of ${item.name} are you adding?`); if (amount) handleRestock(item, Number(amount)); }} className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100 text-emerald-700 px-3 py-1.5 rounded-lg"><ArrowUpCircle size={14} /> Restock</button>
+                      <button onClick={() => openRestock(item)} className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100 text-emerald-700 px-3 py-1.5 rounded-lg"><ArrowUpCircle size={14} /> Restock</button>
                       {isOwner && (<button onClick={() => handleDelete(item.id)} className="text-slate-400 p-1.5 bg-slate-100 rounded-lg"><Trash2 size={16} /></button>)}
                     </div>
                   </div>
@@ -430,6 +492,106 @@ export function FeedList() {
               <p>When you complete an End of Day Audit, the report will be saved here permanently.</p>
             </Card>
           )}
+        </div>
+      )}
+
+      {activeTab === 'prices' && (
+        <Card className="overflow-hidden">
+          <div className="border-b border-slate-100 p-5">
+            <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2"><TrendingUp size={20} className="text-orange-600" /> Feed Purchase Prices</h3>
+            <p className="text-sm text-slate-500 mt-1">Every restock is saved with the price paid, so you can see how store prices change over time.</p>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="min-w-full text-left text-sm whitespace-nowrap">
+              <thead className="bg-slate-50 text-slate-700">
+                <tr>
+                  <th className="px-6 py-3 font-semibold">Date</th>
+                  <th className="px-6 py-3 font-semibold">Item</th>
+                  <th className="px-6 py-3 font-semibold">Quantity</th>
+                  <th className="px-6 py-3 font-semibold">Price / Unit</th>
+                  <th className="px-6 py-3 font-semibold">Change</th>
+                  <th className="px-6 py-3 font-semibold">Total</th>
+                  <th className="px-6 py-3 font-semibold">Supplier</th>
+                </tr>
+              </thead>
+              <tbody>
+                {purchases.length > 0 ? purchases.map((purchase, i) => {
+                  const feedItem = items.find(f => f.id === purchase.feedItemId)
+                  // The previous purchase of the same item (the list is newest first)
+                  const previous = purchases.slice(i + 1).find(p => p.feedItemId === purchase.feedItemId)
+                  const change = previous && previous.unitPrice > 0
+                    ? ((purchase.unitPrice - previous.unitPrice) / previous.unitPrice) * 100
+                    : null
+                  return (
+                    <tr key={purchase.id} className="border-t border-slate-100 hover:bg-slate-50">
+                      <td className="px-6 py-3 text-slate-600">{purchase.purchasedOn}</td>
+                      <td className="px-6 py-3 font-medium text-slate-800">{feedItem?.name || 'Deleted item'}</td>
+                      <td className="px-6 py-3">{purchase.quantity} {feedItem?.unit}</td>
+                      <td className="px-6 py-3 font-bold text-slate-800">KSH {purchase.unitPrice.toLocaleString()}</td>
+                      <td className="px-6 py-3">
+                        {change === null ? <span className="text-slate-400">-</span> : (
+                          <span className={`text-xs font-bold px-2 py-1 rounded-lg ${change > 0 ? 'text-red-700 bg-red-100' : change < 0 ? 'text-emerald-700 bg-emerald-100' : 'text-slate-600 bg-slate-100'}`}>
+                            {change > 0 ? '+' : ''}{change.toFixed(1)}%
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-6 py-3 text-slate-700">KSH {purchase.totalCost.toLocaleString()}</td>
+                      <td className="px-6 py-3 text-slate-500">{purchase.supplier || '-'}</td>
+                    </tr>
+                  )
+                }) : (
+                  <tr><td colSpan={7} className="px-6 py-12 text-center text-slate-500">No purchases recorded yet. They appear here after the next restock.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {restockItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={closeRestock}>
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h4 className="text-lg font-bold text-slate-900 flex items-center gap-2"><ArrowUpCircle size={20} className="text-emerald-600" /> Restock {restockItem.name}</h4>
+            <p className="mt-1 text-sm text-slate-500">In stock now: {restockItem.quantity} {restockItem.unit}</p>
+
+            <form onSubmit={handleRestock} className="mt-5 space-y-4">
+              <label className="text-sm text-slate-700 block">
+                <span className="mb-1 block font-medium">Quantity bought ({restockItem.unit})</span>
+                <input type="number" min="0" step="any" value={restockForm.quantity} onChange={(e) => setRestockForm({ ...restockForm, quantity: e.target.value })} placeholder="e.g. 10" className="w-full rounded-xl border border-slate-300 px-3 py-2" required autoFocus />
+              </label>
+
+              <label className="text-sm text-slate-700 block">
+                <span className="mb-1 block font-medium">Price paid per {singularUnit(restockItem.unit)} (KSH)</span>
+                <input type="number" min="0" step="0.01" value={restockForm.unitPrice} onChange={(e) => setRestockForm({ ...restockForm, unitPrice: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" required />
+                {restockPriceChange !== null && Math.abs(restockPriceChange) >= 0.05 && (
+                  <span className={`mt-1 block text-xs font-medium ${restockPriceChange > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                    {restockPriceChange > 0 ? 'Up' : 'Down'} {Math.abs(restockPriceChange).toFixed(1)}% from the last price (KSH {restockItem.costPerUnit.toLocaleString()})
+                  </span>
+                )}
+              </label>
+
+              <label className="text-sm text-slate-700 block">
+                <span className="mb-1 block font-medium">Supplier / store (optional)</span>
+                <input value={restockForm.supplier} onChange={(e) => setRestockForm({ ...restockForm, supplier: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" />
+              </label>
+
+              <div className="rounded-xl bg-slate-50 px-4 py-3 flex items-center justify-between">
+                <span className="text-sm text-slate-600">Total cost</span>
+                <span className="text-lg font-bold text-slate-900">KSH {restockTotal.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+              </div>
+
+              {!isOwner && (
+                <p className="text-xs text-amber-700 bg-amber-50 rounded-lg px-3 py-2">This will be sent to the Owner for approval. Stock and price are updated once it is approved.</p>
+              )}
+
+              <div className="flex justify-end gap-3 pt-2">
+                <button type="button" onClick={closeRestock} disabled={restocking} className="rounded-xl border border-slate-300 px-5 py-2 text-slate-700 disabled:opacity-50">Cancel</button>
+                <button type="submit" disabled={restocking} className="rounded-xl bg-emerald-600 px-5 py-2 text-white hover:bg-emerald-700 disabled:opacity-50">
+                  {restocking ? 'Saving...' : isOwner ? 'Save Restock' : 'Send for Approval'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>
