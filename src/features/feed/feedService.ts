@@ -1,13 +1,12 @@
 import { supabase } from '../../lib/supabase'
 import type { FeedItem, FeedAudit, FeedPurchase } from '../../lib/schemas'
 
-const todayISO = () => new Date().toISOString().split('T')[0]
-
 function mapFeedItem(row: any): FeedItem {
   return {
     id: row.id, farmId: row.farm_id, name: row.name, category: row.category,
     quantity: Number(row.quantity), unit: row.unit, reorderLevel: Number(row.reorder_level),
     costPerUnit: Number(row.cost_per_unit), lastRestocked: row.last_restocked || undefined,
+    archived: Boolean(row.archived),
     createdAt: new Date(row.created_at)
   }
 }
@@ -37,8 +36,12 @@ function mapFeedPurchase(row: any): FeedPurchase {
   }
 }
 
-export async function getAllFeed(farmId: string): Promise<FeedItem[]> {
-  const { data, error } = await supabase.from('feed_inventory').select('*').eq('farm_id', farmId).order('name', { ascending: true })
+// By default removed (archived) items are left out. Pass true to include them,
+// for example to show the name of a removed item in the price history.
+export async function getAllFeed(farmId: string, includeArchived = false): Promise<FeedItem[]> {
+  let query = supabase.from('feed_inventory').select('*').eq('farm_id', farmId).order('name', { ascending: true })
+  if (!includeArchived) query = query.eq('archived', false)
+  const { data, error } = await query
   if (error) throw error
   return (data || []).map(mapFeedItem)
 }
@@ -47,7 +50,7 @@ export async function addFeedItem(item: Omit<FeedItem, 'id' | 'createdAt'>): Pro
   const { data, error } = await supabase.from('feed_inventory').insert({
     farm_id: item.farmId, name: item.name, category: item.category,
     quantity: item.quantity, unit: item.unit, reorder_level: item.reorderLevel,
-    cost_per_unit: item.costPerUnit, last_restocked: item.lastRestocked || todayISO()
+    cost_per_unit: item.costPerUnit, last_restocked: item.lastRestocked || new Date().toISOString().slice(0, 10)
   }).select().single()
   if (error) throw error
   return mapFeedItem(data)
@@ -56,13 +59,16 @@ export async function addFeedItem(item: Omit<FeedItem, 'id' | 'createdAt'>): Pro
 // Sets the stock quantity directly. Do NOT use this for restocks: use restockFeed(),
 // which also records the price paid. Kept for corrections and any older code that still calls it.
 export async function updateFeedQuantity(id: string, newQuantity: number): Promise<void> {
-  const { error } = await supabase.from('feed_inventory').update({ quantity: newQuantity, last_restocked: todayISO() }).eq('id', id)
+  const { error } = await supabase.from('feed_inventory').update({ quantity: newQuantity, last_restocked: new Date().toISOString().slice(0, 10) }).eq('id', id)
   if (error) throw error
 }
 
-export async function deleteFeedItem(id: string): Promise<void> {
-  const { error } = await supabase.from('feed_inventory').delete().eq('id', id)
+// "Removes" a feed item from the app. The item is hidden, not deleted, so its expenses,
+// feeding logs, purchases and sales are all kept for your records.
+export async function archiveFeedItem(id: string): Promise<void> {
+  const { data, error } = await supabase.from('feed_inventory').update({ archived: true }).eq('id', id).select('id')
   if (error) throw error
+  if (!data || data.length === 0) throw new Error('Nothing was removed. You may not have permission to change feed items.')
 }
 
 // Who the feed was given to:
@@ -77,7 +83,7 @@ export async function logFeedUsage(
 ): Promise<void> {
   const { error: logError } = await supabase.from('feed_consumption').insert({
     farm_id: farmId, feed_item_id: feedItemId, cow_id: cowId, target,
-    date: todayISO(), quantity_used: quantity, recorded_by: recordedBy
+    date: new Date().toISOString().slice(0, 10), quantity_used: quantity, recorded_by: recordedBy
   })
   if (logError) throw logError
 
@@ -87,7 +93,7 @@ export async function logFeedUsage(
 }
 
 export async function getTodayFeedUsage(farmId: string) {
-  const today = todayISO()
+  const today = new Date().toISOString().slice(0, 10)
   const { data, error } = await supabase.from('feed_consumption').select('*').eq('farm_id', farmId).eq('date', today)
   if (error) throw error
   return data || []
@@ -116,7 +122,7 @@ export async function restockFeed(
     p_quantity: quantity,
     p_unit_price: unitPrice,
     p_supplier: supplier?.trim() || null,
-    p_purchased_on: purchasedOn || todayISO()
+    p_purchased_on: purchasedOn || new Date().toISOString().slice(0, 10)
   })
   if (error) throw error
   const row = Array.isArray(data) ? data[0] : data
@@ -137,11 +143,37 @@ export async function getFeedPurchases(farmId: string, feedItemId?: string): Pro
   return (data || []).map(mapFeedPurchase)
 }
 
+// --- SELLING FEED ---
+
+// Sells stock (owners and managers only). The stock goes down and the sale is saved as income.
+// Requires the sell_feed() function from feed-sales-and-remove.sql. Returns the total received.
+export async function sellFeed(
+  feedItemId: string,
+  quantity: number,
+  unitPrice: number,
+  buyer?: string,
+  reason?: string,
+  soldBy?: string,
+  soldOn?: string
+): Promise<number> {
+  const { data, error } = await supabase.rpc('sell_feed', {
+    p_feed_item_id: feedItemId,
+    p_quantity: quantity,
+    p_unit_price: unitPrice,
+    p_buyer: buyer?.trim() || null,
+    p_reason: reason?.trim() || null,
+    p_sold_by: soldBy || null,
+    p_sold_on: soldOn || new Date().toISOString().slice(0, 10)
+  })
+  if (error) throw error
+  return Number(data)
+}
+
 // --- AUDIT FUNCTIONS ---
 export async function saveFeedAudit(farmId: string, auditorName: string, details: any[]): Promise<void> {
   const { error } = await supabase.from('feed_audits').insert({
     farm_id: farmId,
-    date: todayISO(),
+    date: new Date().toISOString().slice(0, 10),
     auditor_name: auditorName,
     details: details
   })

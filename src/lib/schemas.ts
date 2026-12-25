@@ -155,6 +155,7 @@ export interface FeedItem {
   costPerUnit: number
   lastRestocked?: string
   createdAt: Date
+  archived?: boolean
 }
 
 export interface FeedAudit {
@@ -180,5 +181,21 @@ export interface FeedPurchase {
   totalCost: number
   supplier?: string
   purchasedOn: string
+  createdAt: Date
+}
+
+export interface FeedSale {
+  id: string
+  farmId: string
+  feedItemId?: string
+  itemName: string
+  unit: string
+  quantity: number
+  unitPrice: number
+  total: number
+  buyer?: string
+  reason?: string
+  soldOn: string
+  createdByName?: string
   createdAt: Date
 }

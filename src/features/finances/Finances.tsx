@@ -1,9 +1,9 @@
 import { useState, useEffect } from 'react'
 import { Plus, Trash2, ArrowUpRight, ArrowDownRight, DollarSign, CheckCircle, AlertCircle, XCircle, Clock } from 'lucide-react'
-import type { Sale, Expense } from '../../lib/schemas'
+import type { Sale, Expense, FeedSale } from '../../lib/schemas'
 import { Card } from '../../components/Card'
 import { useAuth } from '../auth/AuthContext'
-import { getAllSales, addSale, deleteSale, getAllExpenses, addExpense, deleteExpense, approveExpense, rejectExpense } from './financeService'
+import { getAllSales, addSale, deleteSale, getAllExpenses, addExpense, deleteExpense, approveExpense, rejectExpense, getAllFeedSales } from './financeService'
 
 export function Finances() {
   const { profile } = useAuth()
@@ -14,6 +14,7 @@ export function Finances() {
   const [activeTab, setActiveTab] = useState<'overview' | 'sales' | 'expenses'>('overview')
   
   const [sales, setSales] = useState<Sale[]>([])
+  const [feedSales, setFeedSales] = useState<FeedSale[]>([])
   const [expenses, setExpenses] = useState<Expense[]>([])
   const [loading, setLoading] = useState(true)
 
@@ -32,12 +33,15 @@ export function Finances() {
     if (!farmId || !isOwner) return
     try {
       setLoading(true)
-      const [salesData, expensesData] = await Promise.all([
+      const [salesData, expensesData, feedSalesData] = await Promise.all([
         getAllSales(farmId),
-        getAllExpenses(farmId)
+        getAllExpenses(farmId),
+        // If feed sales can't load, the rest of the page still works
+        getAllFeedSales(farmId).catch(err => { console.error('Error loading feed sales:', err); return [] as FeedSale[] })
       ])
       setSales(salesData)
       setExpenses(expensesData)
+      setFeedSales(feedSalesData)
     } catch (err) {
       console.error('Error loading finances:', err)
     } finally {
@@ -61,7 +65,10 @@ export function Finances() {
   const approvedExpenses = expenses.filter(e => e.status === 'approved')
   const pendingExpenses = expenses.filter(e => e.status === 'pending')
 
-  const totalIncome = sales.reduce((sum, s) => sum + s.total, 0)
+  // Only approved milk sales count as income. Feed sales are recorded by owners/managers, so they always count.
+  const milkIncome = sales.filter(s => s.status === 'approved').reduce((sum, s) => sum + s.total, 0)
+  const feedSaleIncome = feedSales.reduce((sum, s) => sum + s.total, 0)
+  const totalIncome = milkIncome + feedSaleIncome
   const totalExpenses = approvedExpenses.reduce((sum, e) => sum + e.amount, 0)
   const netProfit = totalIncome - totalExpenses
 
@@ -136,7 +143,16 @@ export function Finances() {
               </div>
             )}
             <div className="grid gap-4 md:grid-cols-3">
-              <Card className="p-6 bg-gradient-to-br from-emerald-50 to-white border-emerald-100"><div className="flex items-center justify-between"><div><p className="text-sm font-medium text-emerald-700">Total Income</p><p className="mt-2 text-3xl font-bold text-emerald-900">KSH {totalIncome.toLocaleString()}</p></div><div className="rounded-xl bg-emerald-100 p-3 text-emerald-600"><ArrowUpRight size={24} /></div></div></Card>
+              <Card className="p-6 bg-gradient-to-br from-emerald-50 to-white border-emerald-100">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-medium text-emerald-700">Total Income</p>
+                    <p className="mt-2 text-3xl font-bold text-emerald-900">KSH {totalIncome.toLocaleString()}</p>
+                    <p className="mt-1 text-xs text-emerald-700">Milk KSH {milkIncome.toLocaleString()} · Feed sales KSH {feedSaleIncome.toLocaleString()}</p>
+                  </div>
+                  <div className="rounded-xl bg-emerald-100 p-3 text-emerald-600"><ArrowUpRight size={24} /></div>
+                </div>
+              </Card>
               <Card className="p-6 bg-gradient-to-br from-red-50 to-white border-red-100"><div className="flex items-center justify-between"><div><p className="text-sm font-medium text-red-700">Total Expenses</p><p className="mt-2 text-3xl font-bold text-red-900">KSH {totalExpenses.toLocaleString()}</p></div><div className="rounded-xl bg-red-100 p-3 text-red-600"><ArrowDownRight size={24} /></div></div></Card>
               <Card className="p-6 bg-gradient-to-br from-orange-50 to-white border-orange-100"><div className="flex items-center justify-between"><div><p className="text-sm font-medium text-orange-700">Net Profit</p><p className="mt-2 text-3xl font-bold text-orange-900">KSH {netProfit.toLocaleString()}</p></div><div className="rounded-xl bg-orange-100 p-3 text-orange-600"><DollarSign size={24} /></div></div></Card>
             </div>
@@ -168,10 +184,17 @@ export function Finances() {
                 <thead className="bg-slate-50 text-slate-700"><tr><th className="px-6 py-3 font-semibold">Date</th><th className="px-6 py-3 font-semibold">Details</th><th className="px-6 py-3 font-semibold">Litres</th><th className="px-6 py-3 font-semibold">Price/L</th><th className="px-6 py-3 font-semibold">Total</th><th className="px-6 py-3 font-semibold">Action</th></tr></thead>
                 <tbody>
                   {sales.map(s => (
-                    <tr key={s.id} className="border-t border-slate-100"><td className="px-6 py-3">{s.date}</td><td className="px-6 py-3">
-  <p className="font-medium text-slate-800">{s.buyer || '—'}</p>
-  <p className="text-xs text-slate-500">By: {s.createdByName || 'System'}</p>
-</td><td className="px-6 py-3">{s.litres}L</td><td className="px-6 py-3">KSH {s.pricePerLitre}</td><td className="px-6 py-3 font-bold text-emerald-600">KSH {s.total}</td><td className="px-6 py-3"><button onClick={() => deleteSale(s.id).then(loadData)} className="text-red-500 hover:text-red-700"><Trash2 size={16}/></button></td></tr>
+                    <tr key={s.id} className="border-t border-slate-100">
+                      <td className="px-6 py-3">{s.date}</td>
+                      <td className="px-6 py-3">
+                        <p className="font-medium text-slate-800">{s.buyer || '—'}</p>
+                        <p className="text-xs text-slate-500">By: {s.createdByName || 'System'}</p>
+                      </td>
+                      <td className="px-6 py-3">{s.litres}L</td>
+                      <td className="px-6 py-3">KSH {s.pricePerLitre.toLocaleString()}</td>
+                      <td className="px-6 py-3 font-bold text-emerald-600">KSH {s.total.toLocaleString()}</td>
+                      <td className="px-6 py-3"><button onClick={() => deleteSale(s.id).then(loadData)} className="text-red-500 hover:text-red-700"><Trash2 size={16}/></button></td>
+                    </tr>
                   ))}
                 </tbody>
               </table>
@@ -186,14 +209,67 @@ export function Finances() {
                       <p className="font-bold text-slate-800">{s.date}</p>
                       <p className="text-sm text-slate-500">{s.buyer || 'Unknown Buyer'}</p>
                     </div>
-                    <span className="font-bold text-emerald-600">KSH {s.total}</span>
+                    <span className="font-bold text-emerald-600">KSH {s.total.toLocaleString()}</span>
                   </div>
                   <div className="flex justify-between items-center border-t border-slate-100 pt-2 mt-1">
-                    <p className="text-sm text-slate-600">{s.litres} L @ KSH {s.pricePerLitre}</p>
+                    <p className="text-sm text-slate-600">{s.litres} L @ KSH {s.pricePerLitre.toLocaleString()}</p>
                     <button onClick={() => deleteSale(s.id).then(loadData)} className="text-red-500 p-2 bg-red-50 rounded-lg"><Trash2 size={16}/></button>
                   </div>
                 </Card>
               ))}
+            </div>
+
+            {/* Feed Sales (recorded from the Feed page, counted as income) */}
+            <div className="pt-4 space-y-4">
+              <div>
+                <h3 className="text-xl font-bold text-slate-800">Feed Sales</h3>
+                <p className="text-sm text-slate-500 mt-1">Leftover feed sold by the farm. These count as income. To record one, use the Sell button on the Feed page.</p>
+              </div>
+
+              {/* Desktop Table */}
+              <Card className="overflow-hidden hidden md:block">
+                <table className="min-w-full text-left text-sm">
+                  <thead className="bg-slate-50 text-slate-700"><tr><th className="px-6 py-3 font-semibold">Date</th><th className="px-6 py-3 font-semibold">Feed</th><th className="px-6 py-3 font-semibold">Quantity</th><th className="px-6 py-3 font-semibold">Price / Unit</th><th className="px-6 py-3 font-semibold">Total</th><th className="px-6 py-3 font-semibold">Details</th></tr></thead>
+                  <tbody>
+                    {feedSales.length > 0 ? feedSales.map(s => (
+                      <tr key={s.id} className="border-t border-slate-100">
+                        <td className="px-6 py-3">{s.soldOn}</td>
+                        <td className="px-6 py-3 font-medium text-slate-800">{s.itemName}</td>
+                        <td className="px-6 py-3">{s.quantity} {s.unit}</td>
+                        <td className="px-6 py-3">KSH {s.unitPrice.toLocaleString()}</td>
+                        <td className="px-6 py-3 font-bold text-emerald-600">KSH {s.total.toLocaleString()}</td>
+                        <td className="px-6 py-3">
+                          <p className="text-slate-700">{s.buyer ? `Buyer: ${s.buyer}` : '—'}</p>
+                          {s.reason && <p className="text-xs text-slate-500">Reason: {s.reason}</p>}
+                          <p className="text-xs text-slate-500">By: {s.createdByName || 'System'}</p>
+                        </td>
+                      </tr>
+                    )) : (
+                      <tr><td colSpan={6} className="px-6 py-10 text-center text-slate-500">No feed sales yet.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </Card>
+
+              {/* Mobile Cards */}
+              <div className="md:hidden space-y-4">
+                {feedSales.length > 0 ? feedSales.map(s => (
+                  <Card key={s.id} className="p-4 flex flex-col gap-2">
+                    <div className="flex justify-between items-start">
+                      <div>
+                        <p className="font-bold text-slate-800">{s.itemName}</p>
+                        <p className="text-xs text-slate-500">{s.soldOn}{s.buyer ? ` • ${s.buyer}` : ''}</p>
+                      </div>
+                      <span className="font-bold text-emerald-600">KSH {s.total.toLocaleString()}</span>
+                    </div>
+                    <p className="text-sm text-slate-600 border-t border-slate-100 pt-2 mt-1">{s.quantity} {s.unit} @ KSH {s.unitPrice.toLocaleString()}</p>
+                    {s.reason && <p className="text-xs text-slate-500">Reason: {s.reason}</p>}
+                    <p className="text-xs text-slate-400">By: {s.createdByName || 'System'}</p>
+                  </Card>
+                )) : (
+                  <Card className="p-6 text-center text-slate-500">No feed sales yet.</Card>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -239,7 +315,7 @@ export function Finances() {
                       </td>
                       <td className="px-6 py-3 font-medium text-slate-700">{e.createdByName || 'System'}</td>
                       <td className="px-6 py-3 text-slate-600">{e.description || e.category}</td>
-                      <td className="px-6 py-3 font-bold text-red-600">KSH {e.amount}</td>
+                      <td className="px-6 py-3 font-bold text-red-600">KSH {e.amount.toLocaleString()}</td>
                       <td className="px-6 py-3">
                         {e.status === 'approved' && <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-1 rounded inline-flex items-center gap-1"><CheckCircle size={12}/> Approved</span>}
                         {e.status === 'pending' && <span className="text-xs font-bold text-amber-600 bg-amber-50 px-2 py-1 rounded inline-flex items-center gap-1"><Clock size={12}/> Pending</span>}
@@ -272,7 +348,7 @@ export function Finances() {
                       <p className="font-bold text-slate-800">{e.date}</p>
                       <p className="text-xs text-slate-500">{e.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} • Added by {e.createdByName || 'System'}</p>
                     </div>
-                    <span className="font-bold text-red-600">KSH {e.amount}</span>
+                    <span className="font-bold text-red-600">KSH {e.amount.toLocaleString()}</span>
                   </div>
                   
                   <div className="bg-slate-50 p-2 rounded-lg text-sm text-slate-700">

@@ -1,15 +1,12 @@
 import { useState, useEffect } from 'react'
-import { Plus, Trash2, Package, ArrowUpCircle, Clock, MinusCircle, Calculator, Scale, FileText, Send, CheckCircle2, History, TrendingUp } from 'lucide-react'
+import { Plus, Trash2, Package, ArrowUpCircle, Clock, MinusCircle, Calculator, Scale, FileText, Send, CheckCircle2, History, TrendingUp, DollarSign } from 'lucide-react'
 import type { FeedItem, Expense, Cow, FeedAudit, FeedPurchase } from '../../lib/schemas'
 import { Card } from '../../components/Card'
-import { getAllFeed, addFeedItem, deleteFeedItem, logFeedUsage, getTodayFeedUsage, saveFeedAudit, getAllFeedAudits, restockFeed, getFeedPurchases } from './feedService'
+import { getAllFeed, addFeedItem, archiveFeedItem, logFeedUsage, getTodayFeedUsage, saveFeedAudit, getAllFeedAudits, restockFeed, getFeedPurchases, sellFeed } from './feedService'
 import { addExpense, getAllExpenses } from '../finances/financeService'
 import { getAllCows } from '../cows/cowService'
 import { useAuth } from '../auth/AuthContext'
 import { supabase } from '../../lib/supabase'
-
-const todayISO = () => new Date().toISOString().split('T')[0]
-const formatDate = () => new Date().toLocaleDateString()
 
 // "Bags" -> "bag", "Litres" -> "litre", "Kg" -> "kg"
 const singularUnit = (unit: string) => unit.replace(/s$/i, '').toLowerCase()
@@ -23,7 +20,8 @@ export function FeedList() {
 
   const [activeTab, setActiveTab] = useState<'inventory' | 'logs' | 'audit' | 'history' | 'prices'>('inventory')
   
-  const [items, setItems] = useState<FeedItem[]>([])
+  const [items, setItems] = useState<FeedItem[]>([])        // feed items in use (removed items are left out)
+  const [allItems, setAllItems] = useState<FeedItem[]>([])  // includes removed items, used for names in the price history
   const [allExpenses, setAllExpenses] = useState<Expense[]>([])
   const [cows, setCows] = useState<Cow[]>([])
   const [users, setUsers] = useState<any[]>([])
@@ -42,24 +40,30 @@ export function FeedList() {
   // cowId holds 'herd' (whole herd), 'bulk' (calves / bulk feeding) or a specific cow's id
   const [logForm, setLogForm] = useState({ feedItemId: '', cowId: 'herd', quantity: '' })
 
-  // Restock form (replaces the old prompt box)
+  // Restock form
   const [restockItem, setRestockItem] = useState<FeedItem | null>(null)
   const [restockForm, setRestockForm] = useState({ quantity: '', unitPrice: '', supplier: '' })
   const [restocking, setRestocking] = useState(false)
+
+  // Sell form (owners and managers only)
+  const [sellItem, setSellItem] = useState<FeedItem | null>(null)
+  const [sellForm, setSellForm] = useState({ quantity: '', unitPrice: '', buyer: '', reason: '' })
+  const [selling, setSelling] = useState(false)
 
   const loadData = async () => {
     if (!farmId) return
     try {
       setLoading(true)
       const [feedData, expensesData, cowsData, usersData, usageData, historyData, purchasesData] = await Promise.all([
-        getAllFeed(farmId), getAllExpenses(farmId), getAllCows(farmId),
+        getAllFeed(farmId, true), getAllExpenses(farmId), getAllCows(farmId),
         supabase.from('profiles').select('id, name, worker_number').eq('farm_id', farmId),
         getTodayFeedUsage(farmId),
         getAllFeedAudits(farmId),
         // If the purchase history can't load, the rest of the page still works
         getFeedPurchases(farmId).catch(err => { console.error('Error loading purchase history:', err); return [] as FeedPurchase[] })
       ])
-      setItems(feedData)
+      setAllItems(feedData)
+      setItems(feedData.filter(i => !i.archived))
       setAllExpenses(expensesData)
       setCows(cowsData)
       if (usersData.data) setUsers(usersData.data)
@@ -85,7 +89,7 @@ export function FeedList() {
       })
       if (qty > 0 && cost > 0) {
         await addExpense({
-          farmId, date: todayISO(), category: 'Feed',
+          farmId, date: new Date().toISOString().slice(0, 10), category: 'Feed',
           amount: qty * cost, description: `Initial stock: ${qty} ${form.unit} of ${form.name}`,
           status: isOwner ? 'approved' : 'pending', feedItemId: newItem.id, quantityAdded: qty, createdByName: selectedUser
         })
@@ -109,6 +113,7 @@ export function FeedList() {
     } catch (err) { alert('Failed to log feed usage.') }
   }
 
+  // --- RESTOCK ---
   const openRestock = (item: FeedItem) => {
     setRestockItem(item)
     // Prefill with the last price paid so it only needs changing when the store price changed
@@ -140,7 +145,7 @@ export function FeedList() {
       if (!confirmed) return
     }
 
-    const today = todayISO()
+    const today = new Date().toISOString().slice(0, 10)
     const details = `${qty} ${restockItem.unit} of ${restockItem.name} @ KSH ${price.toLocaleString()} per ${unitName}${supplier ? ` from ${supplier}` : ''}`
 
     setRestocking(true)
@@ -172,9 +177,62 @@ export function FeedList() {
     }
   }
 
-  const handleDelete = async (id: string) => {
-    if (window.confirm('Delete this feed item?')) {
-      try { await deleteFeedItem(id); loadData() } catch (err) { console.error(err) }
+  // --- SELL ---
+  const openSell = (item: FeedItem) => {
+    setSellItem(item)
+    setSellForm({ quantity: '', unitPrice: '', buyer: '', reason: '' })
+  }
+
+  const closeSell = () => {
+    if (!selling) setSellItem(null)
+  }
+
+  const handleSell = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!sellItem || !farmId) return
+
+    const qty = Number(sellForm.quantity)
+    const price = Number(sellForm.unitPrice)
+
+    if (!(qty > 0)) return alert('Enter how many you are selling (more than zero).')
+    if (qty > sellItem.quantity) return alert(`You only have ${sellItem.quantity} ${sellItem.unit} of ${sellItem.name} in stock.`)
+    if (sellForm.unitPrice.trim() === '' || !(price >= 0)) return alert('Enter the price per unit you received. Enter 0 if you received no money.')
+
+    setSelling(true)
+    try {
+      const total = await sellFeed(sellItem.id, qty, price, sellForm.buyer, sellForm.reason, selectedUser, new Date().toISOString().slice(0, 10))
+      alert(
+        total > 0
+          ? `Sold ${qty} ${sellItem.unit} of ${sellItem.name} for KSH ${total.toLocaleString()}. This is now counted as income in Finances.`
+          : `${qty} ${sellItem.unit} of ${sellItem.name} removed from stock. No income was recorded.`
+      )
+      setSellItem(null)
+      loadData()
+    } catch (err: any) {
+      console.error(err)
+      alert(err?.message || 'Failed to record the sale.')
+    } finally {
+      setSelling(false)
+    }
+  }
+
+  // --- REMOVE ---
+  // Removing hides the item but keeps its history (expenses, logs, prices), so Finances stays correct.
+  const handleRemove = async (item: FeedItem) => {
+    if (item.quantity > 0) {
+      return alert(`${item.name} still has ${item.quantity} ${item.unit} in stock.\n\nSell it first with the Sell button. Enter a price of 0 if you are giving it away or throwing it out. Then you can remove it.`)
+    }
+    if (pendingRestocks.some(r => r.feedItemId === item.id)) {
+      return alert(`${item.name} has a restock request waiting for approval. Approve or reject it in Finances first.`)
+    }
+    if (!window.confirm(`Remove "${item.name}" from the feed list?\n\nIts expenses, feeding logs and price history are kept for your records.`)) return
+
+    try {
+      await archiveFeedItem(item.id)
+      loadData()
+    } catch (err: any) {
+      console.error(err)
+      alert(err?.message || 'Failed to remove feed item.')
     }
   }
 
@@ -194,7 +252,7 @@ export function FeedList() {
       }
     })
 
-    let reportText = `📋 *END OF DAY FEED AUDIT*\nSubmitted by: ${selectedUser}\nDate: ${formatDate()}\n\n`
+    let reportText = `📋 *END OF DAY FEED AUDIT*\nSubmitted by: ${selectedUser}\nDate: ${new Date().toLocaleDateString()}\n\n`
     
     auditDetails.forEach(detail => {
       reportText += `* ${detail.itemName}:\n   Expected: ${detail.expected} ${detail.unit}\n   Physical: ${detail.physical} ${detail.unit}\n   Variance: ${detail.variance !== 0 ? `⚠️ ${detail.variance} ${detail.unit}` : '✅ 0'}\n\n`
@@ -237,6 +295,11 @@ export function FeedList() {
   const restockPriceChange = restockItem && restockItem.costPerUnit > 0 && restockPrice > 0
     ? ((restockPrice - restockItem.costPerUnit) / restockItem.costPerUnit) * 100
     : null
+
+  // Live figures for the sell form
+  const sellQty = Number(sellForm.quantity) || 0
+  const sellPrice = Number(sellForm.unitPrice) || 0
+  const sellTotal = sellQty * sellPrice
 
   if (loading) return <div className="p-8 text-slate-500">Loading inventory...</div>
 
@@ -319,9 +382,14 @@ export function FeedList() {
                       <tr key={item.id} className={`border-t border-slate-100 ${isLow ? 'bg-red-50/50' : 'hover:bg-slate-50'}`}>
                         <td className="px-6 py-4"><p className="font-bold text-slate-800 flex items-center gap-2"><Package size={16} className={isLow ? 'text-red-500' : 'text-slate-400'} />{item.name}</p><p className="text-slate-500 text-xs">Last restock: {item.lastRestocked || 'Never'}</p><p className="text-slate-500 text-xs">Current price: KSH {item.costPerUnit.toLocaleString()} per {singularUnit(item.unit)}</p></td>
                         <td className="px-6 py-4"><div className="flex items-baseline gap-1"><span className={`text-xl font-bold ${isLow ? 'text-red-600' : 'text-emerald-600'}`}>{item.quantity}</span><span className="text-slate-500 text-xs">{item.unit}</span></div>{pendingReq ? <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded"><Clock size={10} /> +{pendingReq.quantityAdded} pending</div> : <p className="text-xs text-slate-400">Alert at {item.reorderLevel}</p>}</td>
-                        <td className="px-6 py-4"><button onClick={() => openRestock(item)} className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100 text-emerald-700 hover:bg-emerald-200 px-3 py-1.5 rounded-lg"><ArrowUpCircle size={14} /> Restock</button></td>
+                        <td className="px-6 py-4">
+                          <div className="flex gap-2">
+                            <button onClick={() => openRestock(item)} className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100 text-emerald-700 hover:bg-emerald-200 px-3 py-1.5 rounded-lg"><ArrowUpCircle size={14} /> Restock</button>
+                            {isOwner && item.quantity > 0 && (<button onClick={() => openSell(item)} className="inline-flex items-center gap-1 text-xs font-bold bg-orange-100 text-orange-700 hover:bg-orange-200 px-3 py-1.5 rounded-lg"><DollarSign size={14} /> Sell</button>)}
+                          </div>
+                        </td>
                         <td className="px-6 py-4 font-bold text-slate-700">KSH {(item.quantity * item.costPerUnit).toLocaleString()}</td>
-                        <td className="px-6 py-4">{isOwner && (<button onClick={() => handleDelete(item.id)} className="text-slate-400 hover:text-red-600"><Trash2 size={16} /></button>)}</td>
+                        <td className="px-6 py-4">{isOwner && (<button onClick={() => handleRemove(item)} title="Remove from list" className="text-slate-400 hover:text-red-600"><Trash2 size={16} /></button>)}</td>
                       </tr>
                     )
                   })}
@@ -349,7 +417,8 @@ export function FeedList() {
                     <p className="font-bold text-slate-700 text-sm">KSH {(item.quantity * item.costPerUnit).toLocaleString()}</p>
                     <div className="flex gap-2">
                       <button onClick={() => openRestock(item)} className="inline-flex items-center gap-1 text-xs font-bold bg-emerald-100 text-emerald-700 px-3 py-1.5 rounded-lg"><ArrowUpCircle size={14} /> Restock</button>
-                      {isOwner && (<button onClick={() => handleDelete(item.id)} className="text-slate-400 p-1.5 bg-slate-100 rounded-lg"><Trash2 size={16} /></button>)}
+                      {isOwner && item.quantity > 0 && (<button onClick={() => openSell(item)} className="inline-flex items-center gap-1 text-xs font-bold bg-orange-100 text-orange-700 px-3 py-1.5 rounded-lg"><DollarSign size={14} /> Sell</button>)}
+                      {isOwner && (<button onClick={() => handleRemove(item)} title="Remove from list" className="text-slate-400 p-1.5 bg-slate-100 rounded-lg"><Trash2 size={16} /></button>)}
                     </div>
                   </div>
                 </Card>
@@ -369,7 +438,7 @@ export function FeedList() {
                 </thead>
                 <tbody>
                   {todayUsage.length > 0 ? todayUsage.map((log, i) => {
-                    const feedItem = items.find(f => f.id === log.feed_item_id)
+                    const feedItem = allItems.find(f => f.id === log.feed_item_id)
                     return (
                       <tr key={i} className="border-t border-slate-100 hover:bg-slate-50">
                         <td className="px-6 py-3 font-medium text-slate-800">{feedItem?.name || 'Unknown'}</td>
@@ -388,7 +457,7 @@ export function FeedList() {
 
           <div className="md:hidden space-y-4">
             {todayUsage.length > 0 ? todayUsage.map((log, i) => {
-              const feedItem = items.find(f => f.id === log.feed_item_id)
+              const feedItem = allItems.find(f => f.id === log.feed_item_id)
               return (
                 <Card key={i} className="p-4 flex flex-col gap-2">
                   <div className="flex justify-between items-start">
@@ -528,7 +597,7 @@ export function FeedList() {
               </thead>
               <tbody>
                 {purchases.length > 0 ? purchases.map((purchase, i) => {
-                  const feedItem = items.find(f => f.id === purchase.feedItemId)
+                  const feedItem = allItems.find(f => f.id === purchase.feedItemId)
                   // The previous purchase of the same item (the list is newest first)
                   const previous = purchases.slice(i + 1).find(p => p.feedItemId === purchase.feedItemId)
                   const change = previous && previous.unitPrice > 0
@@ -537,7 +606,7 @@ export function FeedList() {
                   return (
                     <tr key={purchase.id} className="border-t border-slate-100 hover:bg-slate-50">
                       <td className="px-6 py-3 text-slate-600">{purchase.purchasedOn}</td>
-                      <td className="px-6 py-3 font-medium text-slate-800">{feedItem?.name || 'Deleted item'}</td>
+                      <td className="px-6 py-3 font-medium text-slate-800">{feedItem ? `${feedItem.name}${feedItem.archived ? ' (removed)' : ''}` : 'Unknown item'}</td>
                       <td className="px-6 py-3">{purchase.quantity} {feedItem?.unit}</td>
                       <td className="px-6 py-3 font-bold text-slate-800">KSH {purchase.unitPrice.toLocaleString()}</td>
                       <td className="px-6 py-3">
@@ -600,6 +669,55 @@ export function FeedList() {
                 <button type="button" onClick={closeRestock} disabled={restocking} className="rounded-xl border border-slate-300 px-5 py-2 text-slate-700 disabled:opacity-50">Cancel</button>
                 <button type="submit" disabled={restocking} className="rounded-xl bg-emerald-600 px-5 py-2 text-white hover:bg-emerald-700 disabled:opacity-50">
                   {restocking ? 'Saving...' : isOwner ? 'Save Restock' : 'Send for Approval'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {sellItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={closeSell}>
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-white p-6 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <h4 className="text-lg font-bold text-slate-900 flex items-center gap-2"><DollarSign size={20} className="text-orange-600" /> Sell {sellItem.name}</h4>
+            <p className="mt-1 text-sm text-slate-500">In stock now: {sellItem.quantity} {sellItem.unit}. The money received is counted as income in Finances.</p>
+
+            <form onSubmit={handleSell} className="mt-5 space-y-4">
+              <label className="text-sm text-slate-700 block">
+                <span className="mb-1 flex items-center justify-between font-medium">
+                  <span>Quantity sold ({sellItem.unit})</span>
+                  <button type="button" onClick={() => setSellForm({ ...sellForm, quantity: String(sellItem.quantity) })} className="text-xs font-bold text-orange-600 hover:text-orange-700">Sell all</button>
+                </span>
+                <input type="number" min="0" max={sellItem.quantity} step="any" value={sellForm.quantity} onChange={(e) => setSellForm({ ...sellForm, quantity: e.target.value })} placeholder="e.g. 50" className="w-full rounded-xl border border-slate-300 px-3 py-2" required autoFocus />
+              </label>
+
+              <label className="text-sm text-slate-700 block">
+                <span className="mb-1 block font-medium">Price received per {singularUnit(sellItem.unit)} (KSH)</span>
+                <input type="number" min="0" step="0.01" value={sellForm.unitPrice} onChange={(e) => setSellForm({ ...sellForm, unitPrice: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" required />
+                <span className="mt-1 block text-xs text-slate-500">
+                  You bought this at KSH {sellItem.costPerUnit.toLocaleString()} per {singularUnit(sellItem.unit)}. Enter 0 if you are giving it away or throwing it out.
+                </span>
+              </label>
+
+              <label className="text-sm text-slate-700 block">
+                <span className="mb-1 block font-medium">Buyer (optional)</span>
+                <input value={sellForm.buyer} onChange={(e) => setSellForm({ ...sellForm, buyer: e.target.value })} className="w-full rounded-xl border border-slate-300 px-3 py-2" />
+              </label>
+
+              <label className="text-sm text-slate-700 block">
+                <span className="mb-1 block font-medium">Reason (optional)</span>
+                <input value={sellForm.reason} onChange={(e) => setSellForm({ ...sellForm, reason: e.target.value })} placeholder="e.g. Cows do not like it" className="w-full rounded-xl border border-slate-300 px-3 py-2" />
+              </label>
+
+              <div className="rounded-xl bg-slate-50 px-4 py-3 flex items-center justify-between">
+                <span className="text-sm text-slate-600">Total received</span>
+                <span className="text-lg font-bold text-slate-900">KSH {sellTotal.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
+              </div>
+
+              <div className="flex justify-end gap-3 pt-2">
+                <button type="button" onClick={closeSell} disabled={selling} className="rounded-xl border border-slate-300 px-5 py-2 text-slate-700 disabled:opacity-50">Cancel</button>
+                <button type="submit" disabled={selling} className="rounded-xl bg-orange-600 px-5 py-2 text-white hover:bg-orange-700 disabled:opacity-50">
+                  {selling ? 'Saving...' : 'Record Sale'}
                 </button>
               </div>
             </form>
